@@ -161,6 +161,33 @@ policy module is shipped; the services run in the default unconfined service
 domain. The web UI listens on `SIXTA_WEB_PORT`; set `SIXTA_WEB_TLS_CERT` and
 `SIXTA_WEB_TLS_KEY` or keep the port behind a firewall.
 
+## Databases reached by direct SQL connections only
+
+Where every database in `targets.yaml` has a `sql` source and nothing
+else, point `SIXTA_SCHEDULES_FILE` at this file:
+
+    {"schedules":[{"analysis":"weather_forecast","interval":"1h"},{"analysis":"query_watch","interval":"1h"},{"analysis":"lifecycle_watch","interval":"24h"},{"analysis":"contention_watch","interval":"1h"}]}
+
+No entry takes a `target`: each analysis covers every database in one
+run, and an entry naming one sends an argument the tool does not
+declare. The AWS watches, the census and discovery are not registered on
+such an estate. On PostgreSQL (12 and later):
+
+- Grant the role SIXTA connects as `pg_monitor`, which includes
+  `pg_read_all_stats`. Without it other roles' sessions and replication
+  rows are hidden, and SIXTA states those signals not read.
+- Install `pg_stat_statements` for `query_watch`.
+- Declare `storage_volume_bytes` under the target's `metadata` in
+  `targets.yaml`: the size, in bytes as a whole number, of the one
+  volume holding the data directory and `pg_wal`. It is what lets the
+  storage dimension state free space; without it the data and WAL sizes
+  are read and free space is stated not read.
+- Contention is a reading at the moment of each run, not a measured
+  window, and deadlocks are counted from the second run.
+
+MySQL on a SQL connection alone has neither its replication nor its
+data size read yet.
+
 ## What is baked in, what you mount
 
 | | baked in | you supply |
