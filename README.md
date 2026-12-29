@@ -176,7 +176,15 @@ such an estate. On PostgreSQL (12 and later):
 - Grant the role SIXTA connects as `pg_monitor`, which includes
   `pg_read_all_stats`. Without it other roles' sessions and replication
   rows are hidden, and SIXTA states those signals not read.
-- Install `pg_stat_statements` for `query_watch`.
+- Install `pg_stat_statements` for `query_watch`; the forecast also
+  reads its summed calls and execution time (never statement text) for
+  capacity.
+- Capacity there is the server's, judged on its workload: transactions
+  per second, the time per transaction and per statement, and the
+  sessions running. Host CPU and memory cannot be read through a
+  database connection and are not part of it. The databases on one
+  server are read once per run and show the same verdict. Nothing new to
+  schedule.
 - Declare `storage_volume_bytes` under the target's `metadata` in
   `targets.yaml`: the size, in bytes as a whole number, of the one
   volume holding the data directory and `pg_wal`. It is what lets the
@@ -223,8 +231,120 @@ Both containers log JSON to stderr. `SIXTA_DEBUG=1` admits debug records.
 
 ## Microsoft Foundry
 
-`example.env`'s worked example is the Foundry shape with Entra ID: no key,
-`AZURE_TOKEN_CREDENTIALS=prod`, the resource's public FQDN with the `/openai/v1/`
-path, the deployment name as `SIXTA_LLM_MODEL`. The identity needs Cognitive
-Services OpenAI User on the resource; the startup probe proves the identity
-can mint a token, and a missing role shows as a 401 on the first request.
+SIXTA reaches OpenAI models on Microsoft Foundry (Azure OpenAI) through the
+resource's v1 API, authenticated with Entra ID by default, so no key exists
+anywhere. `example.env`'s worked example is this shape.
+
+### Environment
+
+| Variable | Value | Why |
+|---|---|---|
+| `SIXTA_LLM_PROVIDER` | `openai` | selects the OpenAI adapter, which Foundry's v1 API speaks |
+| `SIXTA_OPENAI_BASE_URL` | `https://<resource>.openai.azure.com/openai/v1/` | the resource's public name with the v1 path; `https` is required |
+| `SIXTA_LLM_MODEL` | your Foundry **deployment name** | sent as the model; a deployment name is opaque, so it is checked for presence only, never against a list of model ids |
+| `SIXTA_OPENAI_API_KEY` | leave unset | unset on an Azure OpenAI host selects Entra ID; set, it is sent as a resource key instead |
+| `AZURE_TOKEN_CREDENTIALS` | `prod` | limits the credential chain to the environment, workload identity and managed identity; without it the chain also tries developer-tool credentials and keeps whichever answers first |
+| `SIXTA_LLM_EFFORT` | optional: `low`, `medium`, `high`, `xhigh`, `max` | reasoning effort; `max` is lowered to `xhigh` unless the deployment name starts with `gpt-5.6`, because a name SIXTA does not recognise says nothing about which model family it serves (name the deployment `gpt-5.6-…` to keep `max`) |
+| `SIXTA_LLM_MAX_RETRIES` | optional, default `4` | retries of a rate limit or a transient failure with seconds of backoff; a failure delivered inside the response stream is retried only before any output has begun |
+
+plus the ordinary variables (customer id, MCP URL, data directory, web
+port, and any Datadog keys), all named in `example.env`.
+
+### Model
+
+Deploy a GPT-5.6 model: on Foundry the family is `gpt-5.6-sol`,
+`gpt-5.6-terra` and `gpt-5.6-luna` (there is no plain `gpt-5.6`).
+`gpt-5.6-luna` has been run end to end with SIXTA (multi-turn reasoning,
+tool errors, images, under a key and under Entra ID); Terra and Sol are the
+same family and have not yet been run by Sixta. Do not use `gpt-5-mini`: it
+does not keep its reasoning across turns the way SIXTA's investigations
+need. Several deployments can sit side by side; switching is one line
+(`SIXTA_LLM_MODEL`) and a restart.
+
+### Identity
+
+Whatever runs SIXTA needs the role **Cognitive Services OpenAI User** on the
+Foundry resource. At startup SIXTA asks the credential chain for one token
+for `https://ai.azure.com/.default` and refuses to start, with Azure's
+reason, if none can be minted. That proves the identity exists, not that it
+holds the role: Entra issues the token to any identity in the tenant, so a
+missing role assignment shows as a 401 on the first investigation, not at
+startup. A new role assignment can take a few minutes to take effect.
+
+How the identity is created and bound depends on where SIXTA runs; SIXTA
+itself needs no change between them.
+
+- **Azure VM (Docker Compose or the RPMs).** Enable the VM's
+  system-assigned managed identity and assign it the role. The process
+  reaches it through the instance metadata endpoint (169.254.169.254); with
+  Docker the container reaches it through Docker's default NAT, so do not
+  block that address in the container's network. For a user-assigned
+  identity instead, also set `AZURE_CLIENT_ID` to that identity's client id.
+- **AKS.** Use workload identity: a user-assigned managed identity with the
+  role, a federated credential on it for the cluster's OIDC issuer and the
+  subject `system:serviceaccount:<namespace>:sixta`, then the ServiceAccount
+  annotation and pod label already present (commented) in `k8s/sixta.yaml`.
+  The workload identity webhook injects `AZURE_CLIENT_ID`,
+  `AZURE_TENANT_ID` and the token file; set nothing else.
+- **A host outside Azure.** Use a service principal holding the role:
+  `AZURE_TENANT_ID`, `AZURE_CLIENT_ID` and `AZURE_CLIENT_SECRET` (keep them
+  in the Secret, or in `sixta.env` with mode 0600), or a resource key in
+  `SIXTA_OPENAI_API_KEY`.
+
+### Endpoint, DNS and network
+
+Use the resource's **public** name (`<resource>.openai.azure.com`), even
+behind a private endpoint. With a private endpoint that name resolves
+through the private DNS zone `privatelink.openai.azure.com` to the private
+IP, and the TLS certificate is issued for the public name. The
+`*.privatelink.*` names are Azure's intermediate records, and Microsoft says
+not to call them
+([Connect to private endpoints](https://learn.microsoft.com/en-us/azure/ai-services/cognitive-services-virtual-networks#connect-to-private-endpoints),
+[Private endpoint DNS](https://learn.microsoft.com/en-us/azure/private-link/private-endpoint-dns)).
+Link that zone to the virtual network SIXTA runs in, or the name resolves to
+the public address. SIXTA also accepts the resource's
+`<resource>.services.ai.azure.com` and `<resource>.cognitiveservices.azure.com`
+names; `openai.azure.com` is the one Microsoft documents for the v1 API and
+the one SIXTA has been run against.
+
+Outbound, SIXTA needs `https` (443) to the resource, and, for workload
+identity or a service principal, to `login.microsoftonline.com`, where the
+token is obtained (a VM's managed identity obtains it from the metadata
+endpoint instead).
+
+### Capacity
+
+One investigation sends 200,000 to 400,000 input tokens in under a minute
+(about seven model turns, most of it served from the prompt cache), and
+Azure's tokens-per-minute estimate also counts the output limit of every
+request (64,000 tokens on each of SIXTA's). In testing, a deployment of
+50K TPM was rate-limited at the sixth turn of one investigation, and the
+same investigation completed at 1,000K TPM. Plan on the order of **1,000K
+TPM per investigation you expect to run at the same time**. SIXTA runs at
+most eight at once (a person's questions, alert triage and the forecast's
+investigations share that cap). Retries ride out the edge of a rate limit;
+they are not a substitute for capacity.
+
+### Rollout
+
+1. Create the Foundry deployment and note its name.
+2. Create and bind the identity, assign the role, and link the private DNS
+   zone if there is a private endpoint.
+3. Import the two images into your registry if pulls from GHCR are blocked
+   (see "Pulling the images").
+4. Start mcp-tools, then the backend. The backend's first log lines name
+   the provider and `auth=entra_id`; run one question in the web UI to
+   confirm the role (a 401 there means the role assignment is missing or
+   not yet in effect).
+
+### Known limits
+
+- **Follow-up buttons.** GPT models do not offer the follow-up buttons on
+  their own; on Slack and in the web UI SIXTA asks for them once after the
+  answer, which costs at most one more, mostly cached, model turn per
+  answer.
+- **Content filter.** A request or answer stopped by Azure's content filter
+  is reported as declined by the model. That path is covered by SIXTA's
+  tests but has not yet met a real filtered response.
+- **Sovereign clouds.** Entra ID is used only on public-cloud Azure OpenAI
+  names; a resource in `*.azure.us` or `*.azure.cn` needs a resource key.
